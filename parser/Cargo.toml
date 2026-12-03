@@ -8,7 +8,6 @@ description = "Parser for the .gluon IDL file format"
 
 [dependencies]
 chumsky = "0.12.0"
-convert_case = "0.11.0"
 ansi_term = "0.12"
 
 [dev-dependencies]
