@@ -2,6 +2,7 @@
 name = "codegen-test"
 version.workspace = true
 edition.workspace = true
+publish = false
 
 [dependencies]
 # `local-handlers` so the tests can exercise `RefExt::local_from_ref` / `as_local`, the
