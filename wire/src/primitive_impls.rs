@@ -319,172 +319,217 @@ impl Convertable for String {
 		data.write_str(&self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		4 + self.len()
 	}
 }
 
 impl Convertable for bool {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_bool(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_bool()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_bool(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for u64 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_u64(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_u64()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_u64(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for i64 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_i64(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_i64()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_i64(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for f64 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_f64(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_f64()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_f64(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for u32 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_u32(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_u32()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_u32(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for i32 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_i32(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_i32()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_i32(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for f32 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_f32(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_f32()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_f32(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for u16 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_u16(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_u16()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_u16(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for i16 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_i16(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_i16()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_i16(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for u8 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_u8(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_u8()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_u8(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}
 }
 impl Convertable for i8 {
+	#[inline]
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_i8(*self)
 	}
+	#[inline]
 	fn read(data: &mut crate::DataReader) -> Result<Self, ReadError> {
 		data.read_i8()
 	}
+	#[inline]
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
 		data.write_i8(self)
 	}
 
+	#[inline]
 	fn encoded_len(&self) -> usize {
 		size_of::<Self>()
 	}

@@ -61,6 +61,7 @@ impl DataBuilder {
 	}
 }
 impl Sink for DataBuilder {
+	#[inline]
 	fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), WriteError> {
 		self.data.extend_from_slice(bytes);
 		Ok(())
@@ -108,6 +109,7 @@ impl BareBuilder {
 	}
 }
 impl Sink for BareBuilder {
+	#[inline]
 	fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), WriteError> {
 		self.data.extend_from_slice(bytes);
 		Ok(())
@@ -159,10 +161,12 @@ impl DataReader {
 	}
 
 	/// a length prefix is untrusted, so preallocate no more elements than there are bytes left
+	#[inline]
 	pub(crate) fn capacity_for(&self, len: u32) -> usize {
 		(len as usize).min(self.data.len() - self.cursor)
 	}
 
+	#[inline]
 	fn read_bytes(&mut self, len: usize) -> Result<&[u8], ReadError> {
 		let end = self
 			.cursor
@@ -253,18 +257,21 @@ impl DataReader {
 		*out = String::from_utf8(bytes)?;
 		Ok(())
 	}
+	#[inline]
 	pub fn read_f64(&mut self) -> Result<f64, ReadError> {
 		let bytes = self.read_bytes(size_of::<f64>())?;
 		Ok(f64::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_f32(&mut self) -> Result<f32, ReadError> {
 		let bytes = self.read_bytes(size_of::<f32>())?;
 		Ok(f32::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_bool(&mut self) -> Result<bool, ReadError> {
 		Ok(self.read_u8()? != 0)
 	}
@@ -278,48 +285,56 @@ impl DataReader {
 
 // the ints
 impl DataReader {
+	#[inline]
 	pub fn read_u64(&mut self) -> Result<u64, ReadError> {
 		let bytes = self.read_bytes(size_of::<u64>())?;
 		Ok(u64::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_i64(&mut self) -> Result<i64, ReadError> {
 		let bytes = self.read_bytes(size_of::<i64>())?;
 		Ok(i64::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_u32(&mut self) -> Result<u32, ReadError> {
 		let bytes = self.read_bytes(size_of::<u32>())?;
 		Ok(u32::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_i32(&mut self) -> Result<i32, ReadError> {
 		let bytes = self.read_bytes(size_of::<i32>())?;
 		Ok(i32::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_u16(&mut self) -> Result<u16, ReadError> {
 		let bytes = self.read_bytes(size_of::<u16>())?;
 		Ok(u16::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_i16(&mut self) -> Result<i16, ReadError> {
 		let bytes = self.read_bytes(size_of::<i16>())?;
 		Ok(i16::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_u8(&mut self) -> Result<u8, ReadError> {
 		let bytes = self.read_bytes(size_of::<u8>())?;
 		Ok(u8::from_le_bytes(
 			bytes.try_into().map_err(|_| ReadError::NotEnoughBytes)?,
 		))
 	}
+	#[inline]
 	pub fn read_i8(&mut self) -> Result<i8, ReadError> {
 		let bytes = self.read_bytes(size_of::<i8>())?;
 		Ok(i8::from_le_bytes(

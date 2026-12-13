@@ -452,6 +452,7 @@ impl Chunked<'_> {
 	}
 }
 impl Sink for Chunked<'_> {
+	#[inline]
 	fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), WriteError> {
 		if bytes.len() > CHUNK - self.used {
 			self.flush()?;
