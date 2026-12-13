@@ -755,7 +755,7 @@ impl Test {
         let (mut gluon_recv, gluon_ret) = gluon_ipc::ReturnReceiver::new()?;
         gluon_builder.write_ref(&gluon_ret)?;
         drop(gluon_ret);
-        gluon_ipc::transact(&self.obj, 9u32, gluon_builder)?;
+        gluon_ipc::transact_async(&self.obj, 9u32, gluon_builder).await?;
         let mut reader = gluon_recv.recv().await?;
         tracing::trace!(interface = "Test", method = "ping", "←");
         Ok(())
@@ -771,7 +771,7 @@ impl Test {
         gluon_builder.write_ref(&gluon_ret)?;
         drop(gluon_ret);
         input.write(&mut gluon_builder)?;
-        gluon_ipc::transact(&self.obj, 10u32, gluon_builder)?;
+        gluon_ipc::transact_async(&self.obj, 10u32, gluon_builder).await?;
         let mut reader = gluon_recv.recv().await?;
         let __ret_output = {
             let __w: proxied::TestEnum = gluon_ipc::Convertable::read(&mut reader)?;
@@ -794,7 +794,7 @@ impl Test {
         gluon_builder.write_ref(&gluon_ret)?;
         drop(gluon_ret);
         input.write(&mut gluon_builder)?;
-        gluon_ipc::transact(&self.obj, 11u32, gluon_builder)?;
+        gluon_ipc::transact_async(&self.obj, 11u32, gluon_builder).await?;
         let mut reader = gluon_recv.recv().await?;
         let __ret_output = gluon_ipc::Convertable::read(&mut reader)?;
         tracing::trace!(interface = "Test", method = "echo_ref", ? __ret_output, "←");
@@ -811,7 +811,7 @@ impl Test {
         gluon_builder.write_ref(&gluon_ret)?;
         drop(gluon_ret);
         input.write(&mut gluon_builder)?;
-        gluon_ipc::transact(&self.obj, 12u32, gluon_builder)?;
+        gluon_ipc::transact_async(&self.obj, 12u32, gluon_builder).await?;
         let mut reader = gluon_recv.recv().await?;
         let __ret_output = gluon_ipc::Convertable::read(&mut reader)?;
         tracing::trace!(
@@ -825,7 +825,7 @@ impl Test {
         let (mut gluon_recv, gluon_ret) = gluon_ipc::ReturnReceiver::new()?;
         gluon_builder.write_ref(&gluon_ret)?;
         drop(gluon_ret);
-        gluon_ipc::transact(&self.obj, 13u32, gluon_builder)?;
+        gluon_ipc::transact_async(&self.obj, 13u32, gluon_builder).await?;
         let mut reader = gluon_recv.recv().await?;
         let __ret_position = {
             let __w: super::types::proxied::Vec3 = gluon_ipc::Convertable::read(
@@ -850,7 +850,7 @@ impl Test {
         gluon_builder.write_ref(&gluon_ret)?;
         drop(gluon_ret);
         shapes.write(&mut gluon_builder)?;
-        gluon_ipc::transact(&self.obj, 14u32, gluon_builder)?;
+        gluon_ipc::transact_async(&self.obj, 14u32, gluon_builder).await?;
         let mut reader = gluon_recv.recv().await?;
         let __ret_count = gluon_ipc::Convertable::read(&mut reader)?;
         tracing::trace!(

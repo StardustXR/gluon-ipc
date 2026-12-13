@@ -732,7 +732,7 @@ pub fn gen_interface(
                             gluon_builder.write_ref(&gluon_ret)?;
                             drop(gluon_ret);
                             #(#params_write)*
-                            gluon_ipc::transact(&self.obj, #i, gluon_builder)?;
+                            gluon_ipc::transact_async(&self.obj, #i, gluon_builder).await?;
                             // safe since we're also holding the channel sender
                             let mut reader = gluon_recv.recv().await?;
                             #(#ret_let_stmts)*

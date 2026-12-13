@@ -236,6 +236,37 @@ mod tests {
 		);
 	}
 
+	/// the payload is big so the socket fills in a few dozen calls, queued fds count
+	/// against every other process of this user
+	#[tokio::test]
+	async fn a_burst_of_calls_waits_for_room() {
+		let (_node, local) = test_node();
+		let mut calls = tokio::task::JoinSet::new();
+		for id in 0..64 {
+			let test = local.proxy().clone();
+			calls.spawn(async move {
+				let test_struct = protocol::test::TestStruct {
+					string: "a".repeat(7000),
+					id,
+					binder_ref: test.clone(),
+					position: MyVec3 {
+						x: 0.0,
+						y: 0.0,
+						z: 0.0,
+					},
+				};
+				test.echo(MyTestEnum(protocol::test::proxied::TestEnum::TestStruct {
+					test_struct: test_struct.into(),
+				}))
+				.await
+				.map(|_| ())
+			});
+		}
+		for r in calls.join_all().await {
+			r.unwrap();
+		}
+	}
+
 	// --- LocalRef ---
 
 	/// The point of the whole thing: an object we built reaches its handler with no node

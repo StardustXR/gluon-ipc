@@ -195,6 +195,17 @@ pub fn transact(target: &Ref, code: u32, data: DataBuilder) -> Result<(), SendEr
 	target.try_send(data.finish(code)).map_err(SendError::from)
 }
 
+/// [`transact`] that waits for room instead of reporting [`SendError::Full`]
+///
+/// only for calls that wait on a reply anyway, a one-way send that waits could deadlock
+/// two handlers sending to each other
+pub async fn transact_async(target: &Ref, code: u32, data: DataBuilder) -> Result<(), SendError> {
+	target
+		.send(data.finish(code))
+		.await
+		.map_err(|e| TrySendError::from(e).into())
+}
+
 #[derive(Debug, Error)]
 pub enum SendError {
 	#[error("Failed to write Parameters: {0}")]
