@@ -858,6 +858,27 @@ impl Test {
         );
         Ok(__ret_count)
     }
+    pub async fn count_shapes_inline(
+        &self,
+        shapes: impl Into<Vec<Shape>>,
+    ) -> Result<u32, gluon_ipc::SendError> {
+        let shapes: Vec<Shape> = shapes.into();
+        tracing::trace!(
+            interface = "Test", method = "count_shapes_inline", ? shapes, "→"
+        );
+        let mut gluon_builder = gluon_ipc::DataBuilder::new();
+        let (mut gluon_recv, gluon_ret) = gluon_ipc::ReturnReceiver::new()?;
+        gluon_builder.write_ref(&gluon_ret)?;
+        drop(gluon_ret);
+        shapes.write(&mut gluon_builder)?;
+        gluon_ipc::transact_async(&self.obj, 15u32, gluon_builder).await?;
+        let mut reader = gluon_recv.recv().await?;
+        let __ret_count = gluon_ipc::Convertable::read(&mut reader)?;
+        tracing::trace!(
+            interface = "Test", method = "count_shapes_inline", ? __ret_count, "←"
+        );
+        Ok(__ret_count)
+    }
     ///only use this when you know the ref leads to something implementing this interface, else the consquences are for you to find out
     pub fn from_ref(obj: gluon_ipc::Ref) -> Test {
         Test { obj }
@@ -984,6 +1005,23 @@ pub trait TestHandler: gluon_ipc::Handler + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), gluon_ipc::SendError>> + Send + Sync {
         async move {
             let count = self.count_shapes(_ctx, shapes).await;
+            reply.send(count)
+        }
+    }
+    fn count_shapes_inline(
+        &self,
+        _ctx: gluon_ipc::Context,
+        shapes: Vec<Shape>,
+    ) -> impl Future<Output = u32> + Send + Sync;
+    ///Dispatched instead of [`Self::count_shapes_inline`] so a slow reply doesn't hold up dispatch of the next transaction. The default implementation just awaits `count_shapes_inline` and sends the result through `reply`. Override this method instead of `count_shapes_inline` to defer the reply: stash `reply` (it's `Send + Sync + 'static`) somewhere else — a channel, a queue, another task — and return as soon as this method's future is done, without waiting for the reply to actually be sent.
+    fn count_shapes_inline_oneway(
+        &self,
+        _ctx: gluon_ipc::Context,
+        shapes: Vec<Shape>,
+        reply: gluon_ipc::ReplySender<u32>,
+    ) -> impl Future<Output = Result<(), gluon_ipc::SendError>> + Send + Sync {
+        async move {
+            let count = self.count_shapes_inline(_ctx, shapes).await;
             reply.send(count)
         }
     }
@@ -1167,6 +1205,34 @@ pub trait TestHandler: gluon_ipc::Handler + Send + Sync + 'static {
                             tracing::trace_span!(
                                 "dispatching", interface = "Test", method = "count_shapes",
                                 method_id = 14u32
+                            ),
+                        )
+                        .await?;
+                }
+                15u32 => {
+                    let return_callback = gluon_data.read_ref()?;
+                    let param_shapes = gluon_ipc::Convertable::read(&mut gluon_data)?;
+                    tracing::trace!(
+                        interface = "Test", method = "count_shapes_inline", ?
+                        param_shapes, "dispatching"
+                    );
+                    drop(gluon_data);
+                    let reply: gluon_ipc::ReplySender<u32> = gluon_ipc::ReplySender::new(
+                        return_callback,
+                        |count, gluon_out| {
+                            tracing::trace!(
+                                interface = "Test", method = "count_shapes_inline", ? count,
+                                "←"
+                            );
+                            count.write_owned(gluon_out)?;
+                            Ok(())
+                        },
+                    );
+                    self.count_shapes_inline_oneway(ctx, param_shapes, reply)
+                        .instrument(
+                            tracing::trace_span!(
+                                "dispatching", interface = "Test", method =
+                                "count_shapes_inline", method_id = 15u32
                             ),
                         )
                         .await?;

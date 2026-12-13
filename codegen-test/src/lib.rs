@@ -128,6 +128,10 @@ impl TestHandler for TestHandlerImpl {
 	) -> u32 {
 		shapes.decode().map_or(0, |v| v.len() as u32)
 	}
+
+	async fn count_shapes_inline(&self, _ctx: Context, shapes: Vec<protocol::test::Shape>) -> u32 {
+		shapes.len() as u32
+	}
 }
 
 /// A second handler for the same interface, so a test can ask a proxy for the *wrong*
@@ -166,6 +170,9 @@ impl TestHandler for SecondTestHandler {
 		_ctx: Context,
 		_shapes: gluon_ipc::Buf<Vec<protocol::test::Shape>>,
 	) -> u32 {
+		0
+	}
+	async fn count_shapes_inline(&self, _ctx: Context, _shapes: Vec<protocol::test::Shape>) -> u32 {
 		0
 	}
 }
@@ -402,6 +409,88 @@ mod tests {
 		let buf = gluon_ipc::Buf::new(&shapes).unwrap();
 		assert!(buf.len() > gluon_ipc::MAX_MESSAGE_SIZE as u64);
 		assert_eq!(local.proxy().count_shapes(buf).await.unwrap(), 3000);
+	}
+
+	/// end to end latency of shipping lots of data, run with
+	/// `cargo test --release -p codegen-test buf_latency -- --ignored --nocapture`
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[ignore]
+	async fn buf_latency() {
+		use gluon_ipc::{Buf, BufWriter, Convertable};
+		use protocol::test::Shape;
+		use std::time::{Duration, Instant};
+
+		let (_node, local) = test_node();
+		let p = local.proxy();
+		let stats = |mut d: Vec<Duration>| {
+			d.sort();
+			format!(
+				"p50 {:>9.1?} p99 {:>9.1?}",
+				d[d.len() / 2],
+				d[d.len() * 99 / 100]
+			)
+		};
+		let runs = |kib: usize| (2048 / kib).clamp(20, 2000);
+
+		let mut ping = Vec::new();
+		for _ in 0..2000 {
+			let t = Instant::now();
+			p.ping().await.unwrap();
+			ping.push(t.elapsed());
+		}
+		println!("empty round trip (ping)            {}", stats(ping));
+
+		for kib in [1, 4, 16, 256, 4096, 65536] {
+			let shapes = vec![
+				Shape::Named {
+					name: "abcdefghijklmnopqrstuvwxyz".into()
+				};
+				kib * 1024 / 32
+			];
+			let mut w = BufWriter::new().unwrap();
+			let (mut encode, mut call, mut total, mut live, mut inline) =
+				(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+			let (mut read, mut decode) = (Vec::new(), Vec::new());
+			let local_buf = Buf::new(&shapes).unwrap();
+			for _ in 0..runs(kib) {
+				let t = Instant::now();
+				std::hint::black_box(local_buf.bytes().unwrap());
+				read.push(t.elapsed());
+				let t = Instant::now();
+				std::hint::black_box(local_buf.decode().unwrap());
+				decode.push(t.elapsed());
+			}
+			for _ in 0..runs(kib) {
+				let t = Instant::now();
+				let buf = Buf::new(&shapes).unwrap();
+				let encoded = t.elapsed();
+				let n = p.count_shapes(buf).await.unwrap();
+				total.push(t.elapsed());
+				encode.push(encoded);
+				call.push(t.elapsed() - encoded);
+				assert_eq!(n as usize, shapes.len());
+
+				let t = Instant::now();
+				w.set(&shapes).unwrap();
+				p.count_shapes(w.share().unwrap()).await.unwrap();
+				live.push(t.elapsed());
+
+				if shapes.encoded_len() < 8000 {
+					let t = Instant::now();
+					p.count_shapes_inline(shapes.clone()).await.unwrap();
+					inline.push(t.elapsed());
+				}
+			}
+			println!("{kib:>6} KiB Buf::new                 {}", stats(encode));
+			println!("{kib:>6} KiB send + decode + reply    {}", stats(call));
+			println!("{kib:>6} KiB   of which pread alone   {}", stats(read));
+			println!("{kib:>6} KiB   of which decode alone  {}", stats(decode));
+			println!("{kib:>6} KiB total                    {}", stats(total));
+			println!("{kib:>6} KiB BufWriter total          {}", stats(live));
+			if !inline.is_empty() {
+				println!("{kib:>6} KiB inline, no buf          {}", stats(inline));
+			}
+		}
 	}
 
 	#[test]

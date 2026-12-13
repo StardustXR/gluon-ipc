@@ -1,4 +1,4 @@
-use crate::{BareBuilder, Bufferable, Convertable, DataReader, ReadError, Sink, WriteError};
+use crate::{Bufferable, Convertable, DataReader, ReadError, Sink, ToRef, WriteError};
 use rustix::{
 	fs::{FileType, MemfdFlags, OFlags, copy_file_range, fcntl_getfl, fstat, memfd_create},
 	io::Errno,
@@ -89,22 +89,22 @@ impl<T> Buf<T> {
 }
 impl Buf<Raw> {
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, BufError> {
-		let len = bytes.len() as u64;
+		let file = memfd()?;
+		file.write_all_at(bytes, 0)?;
 		Ok(Self {
-			file: memfd(bytes)?,
-			len,
+			file,
+			len: bytes.len() as u64,
 			_t: PhantomData,
 		})
 	}
 }
 impl<T: Bufferable> Buf<T> {
 	pub fn new(value: &T) -> Result<Self, WriteError> {
-		let mut data = BareBuilder::new();
-		value.write(&mut data)?;
-		let bytes = data.into_bytes();
+		let file = memfd()?;
+		let len = encode_into(&file, value)?;
 		Ok(Self {
-			file: memfd(&bytes)?,
-			len: bytes.len() as u64,
+			file,
+			len,
 			_t: PhantomData,
 		})
 	}
@@ -160,15 +160,13 @@ impl<T: 'static> Convertable for Buf<T> {
 pub struct BufWriter<T = Raw> {
 	file: File,
 	len: u64,
-	scratch: Vec<u8>,
 	_t: PhantomData<fn() -> T>,
 }
 impl<T> BufWriter<T> {
 	pub fn new() -> Result<Self, BufError> {
 		Ok(Self {
-			file: memfd(&[])?,
+			file: memfd()?,
 			len: 0,
-			scratch: Vec::new(),
 			_t: PhantomData,
 		})
 	}
@@ -187,26 +185,24 @@ impl<T> BufWriter<T> {
 			_t: PhantomData,
 		})
 	}
-	fn replace(&mut self, bytes: &[u8]) -> Result<(), BufError> {
-		self.file.write_all_at(bytes, 0)?;
-		self.file.set_len(bytes.len() as u64)?;
-		self.len = bytes.len() as u64;
+	fn resize(&mut self, len: u64) -> Result<(), BufError> {
+		self.file.set_len(len)?;
+		self.len = len;
 		Ok(())
 	}
 }
 impl BufWriter<Raw> {
 	pub fn set_bytes(&mut self, bytes: &[u8]) -> Result<(), BufError> {
-		self.replace(bytes)
+		self.file.write_all_at(bytes, 0)?;
+		self.resize(bytes.len() as u64)
 	}
 }
 impl<T: Bufferable> BufWriter<T> {
+	/// encodes straight over the shared file, so an encode that fails partway leaves peers
+	/// reading a mix of old and new under the old length
 	pub fn set(&mut self, value: &T) -> Result<(), WriteError> {
-		let mut data = BareBuilder::reuse(std::mem::take(&mut self.scratch));
-		value.write(&mut data)?;
-		let bytes = data.into_bytes();
-		let res = self.replace(&bytes);
-		self.scratch = bytes;
-		Ok(res?)
+		let len = encode_into(&self.file, value)?;
+		Ok(self.resize(len)?)
 	}
 }
 
@@ -225,10 +221,67 @@ fn check(file: &File, len: u64) -> Result<(), BufError> {
 	Ok(())
 }
 
-fn memfd(bytes: &[u8]) -> Result<File, BufError> {
-	let file = File::from(memfd_create("gluon-buf", MemfdFlags::CLOEXEC)?);
-	file.write_all_at(bytes, 0)?;
-	Ok(file)
+fn encode_into(file: &File, value: &impl Convertable) -> Result<u64, WriteError> {
+	let mut w = Chunked {
+		file,
+		chunk: [0; CHUNK],
+		used: 0,
+		at: 0,
+	};
+	value.write(&mut w)?;
+	w.flush()?;
+	Ok(w.at)
+}
+
+/// past 32k bigger chunks stop paying for the stack they take
+const CHUNK: usize = 32 * 1024;
+
+/// encodes into a file through a chunk on the stack, so even a huge value never needs a
+/// copy of itself in memory. a write too big for the chunk goes straight to the file
+struct Chunked<'a> {
+	file: &'a File,
+	chunk: [u8; CHUNK],
+	used: usize,
+	at: u64,
+}
+impl Chunked<'_> {
+	fn put(&mut self, bytes: &[u8]) -> Result<(), BufError> {
+		self.file.write_all_at(bytes, self.at)?;
+		self.at += bytes.len() as u64;
+		Ok(())
+	}
+	fn flush(&mut self) -> Result<(), BufError> {
+		self.file.write_all_at(&self.chunk[..self.used], self.at)?;
+		self.at += self.used as u64;
+		self.used = 0;
+		Ok(())
+	}
+}
+impl Sink for Chunked<'_> {
+	fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), WriteError> {
+		if bytes.len() > CHUNK - self.used {
+			self.flush()?;
+			if bytes.len() > CHUNK {
+				return Ok(self.put(bytes)?);
+			}
+		}
+		self.chunk[self.used..self.used + bytes.len()].copy_from_slice(bytes);
+		self.used += bytes.len();
+		Ok(())
+	}
+	fn write_fd(&mut self, _fd: BorrowedFd<'_>) -> Result<(), WriteError> {
+		Err(WriteError::DescriptorsInBytes)
+	}
+	fn write_owned_fd(&mut self, _fd: OwnedFd) -> Result<(), WriteError> {
+		Err(WriteError::DescriptorsInBytes)
+	}
+	fn write_ref(&mut self, _node_ref: &impl ToRef) -> Result<(), WriteError> {
+		Err(WriteError::DescriptorsInBytes)
+	}
+}
+
+fn memfd() -> Result<File, BufError> {
+	Ok(File::from(memfd_create("gluon-buf", MemfdFlags::CLOEXEC)?))
 }
 
 fn eof_is_short(e: io::Error) -> BufError {
@@ -378,20 +431,41 @@ mod tests {
 	}
 
 	#[test]
-	fn writer_reuses_scratch() {
-		let mut w = BufWriter::new().unwrap();
-		w.set(&vec![1u64; 100]).unwrap();
-		let ptr = w.scratch.as_ptr();
-		w.set(&vec![2u64; 50]).unwrap();
-		assert_eq!(w.scratch.as_ptr(), ptr);
-	}
-
-	#[test]
 	fn writer_raw() {
 		let mut w = BufWriter::new().unwrap();
 		w.set_bytes(b"hello world").unwrap();
 		w.set_bytes(b"bye").unwrap();
 		assert_eq!(w.share().unwrap().bytes().unwrap(), b"bye");
+	}
+
+	#[test]
+	fn chunk_boundaries() {
+		let big = String::from_utf8(vec![b'x'; CHUNK * 3 + 7]).unwrap();
+		let cases = [
+			vec![],
+			vec![String::from("small")],
+			vec![String::from_utf8(vec![b'y'; CHUNK - 8]).unwrap()],
+			vec![String::from_utf8(vec![b'y'; CHUNK - 4]).unwrap(); 3],
+			vec![String::from("before"), big.clone(), String::from("after")],
+			vec![String::from("z"); CHUNK],
+		];
+		for v in cases {
+			let buf = send(&Buf::new(&v).unwrap()).unwrap();
+			assert_eq!(buf.len() as usize, v.encoded_len());
+			assert_eq!(buf.decode().unwrap(), v);
+		}
+	}
+
+	#[test]
+	fn writer_set_over_chunks() {
+		let mut w = BufWriter::new().unwrap();
+		let big = vec![String::from("big"); CHUNK];
+		w.set(&big).unwrap();
+		let mut got = send(&w.share().unwrap()).unwrap();
+		assert_eq!(got.decode().unwrap(), big);
+		w.set(&vec![String::from("small")]).unwrap();
+		got.set_len(w.len()).unwrap();
+		assert_eq!(got.decode().unwrap(), vec![String::from("small")]);
 	}
 
 	#[test]
