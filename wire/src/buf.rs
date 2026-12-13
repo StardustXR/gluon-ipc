@@ -11,46 +11,82 @@ use std::{
 		fd::{AsFd, BorrowedFd, OwnedFd},
 		unix::fs::FileExt,
 	},
+	sync::atomic::{Ordering, fence},
 };
 use thiserror::Error;
 
 /// the contents of a [`Buf`] that's just bytes, not an encoded value
 pub enum Raw {}
 
-/// a sized readable file sent by fd, for data that won't fit in a message
+/// a readable file sent by fd, for data that won't fit in a message
 ///
-/// the file isn't sealed, so whoever sent it can still rewrite or truncate it. the protocol is
-/// responsible for handling synchronization on writes after the initial share. reads use
-/// `pread` and never trust the length past what the file actually has, so the worst a
-/// peer can do is hand you garbage or a [`BufError::TooShort`]
+/// a static one is meant to be read once, a live one from [`BufWriter::share`] can be
+/// rewritten whenever its sender likes and [`Buf::update`] picks that up. anything that only
+/// wants the contents right now can read either without caring which it got
+///
+/// the file isn't sealed, so even a static one can be changed under you if its sender
+/// misbehaves. reads use `pread` and never trust the length past what the file actually has,
+/// so the worst a peer can do is hand you garbage or a [`BufError`]
 pub struct Buf<T = Raw> {
 	file: File,
-	len: u64,
+	kind: Kind,
 	_t: PhantomData<fn() -> T>,
 }
+
+enum Kind {
+	Static {
+		len: u64,
+		read: bool,
+	},
+	/// the file starts with a header, see [`Header`]
+	Live {
+		/// generation of the last update, 0 is never written so it's never new
+		seen: u64,
+		scratch: Vec<u8>,
+	},
+}
+const STATIC_TAG: u8 = 0;
+const LIVE_TAG: u8 = 1;
+
 impl<T> Buf<T> {
 	/// any fd will do as long as it's a regular file with at least `len` bytes you can read
 	pub fn from_fd(fd: impl Into<OwnedFd>, len: u64) -> Result<Self, BufError> {
 		let file = File::from(fd.into());
 		check(&file, len)?;
+		Ok(Self::new_static(file, len))
+	}
+	fn new_static(file: File, len: u64) -> Self {
+		Self {
+			file,
+			kind: Kind::Static { len, read: false },
+			_t: PhantomData,
+		}
+	}
+	fn new_live(file: File) -> Result<Self, BufError> {
+		check(&file, Header::SIZE)?;
 		Ok(Self {
 			file,
-			len,
+			kind: Kind::Live {
+				seen: 0,
+				scratch: Vec::new(),
+			},
 			_t: PhantomData,
 		})
 	}
-	pub fn len(&self) -> u64 {
-		self.len
+
+	/// whether its sender might change it, so if it's worth calling [`Buf::update`] again
+	pub fn is_live(&self) -> bool {
+		matches!(self.kind, Kind::Live { .. })
 	}
-	pub fn is_empty(&self) -> bool {
-		self.len == 0
+	/// a live one has to ask the file, and it can be different by the time you read it
+	pub fn len(&self) -> Result<u64, BufError> {
+		match self.kind {
+			Kind::Static { len, .. } => Ok(len),
+			Kind::Live { .. } => Ok(Header::read(&self.file)?.len),
+		}
 	}
-	/// for when the sender changed the file and only told you the new length, so the same
-	/// fd keeps working without sending a new one
-	pub fn set_len(&mut self, len: u64) -> Result<(), BufError> {
-		check(&self.file, len)?;
-		self.len = len;
-		Ok(())
+	pub fn is_empty(&self) -> Result<bool, BufError> {
+		Ok(self.len()? == 0)
 	}
 
 	pub fn bytes(&self) -> Result<Vec<u8>, BufError> {
@@ -60,20 +96,51 @@ impl<T> Buf<T> {
 	}
 	/// [`Buf::bytes`] into an old buffer so rereading doesn't allocate
 	pub fn bytes_into(&self, out: &mut Vec<u8>) -> Result<(), BufError> {
-		let len = usize::try_from(self.len).map_err(|_| BufError::TooLarge(self.len))?;
-		out.clear();
-		out.try_reserve_exact(len)
-			.map_err(|_| BufError::TooLarge(self.len))?;
-		out.resize(len, 0);
-		self.file.read_exact_at(out, 0).map_err(eof_is_short)
+		match self.kind {
+			Kind::Static { len, .. } => read_into(&self.file, 0, len, out),
+			Kind::Live { .. } => snapshot(&self.file, out).map(|_| ()),
+		}
+	}
+	/// [`Buf::update`] but just the bytes
+	pub fn update_bytes(&mut self, out: &mut Vec<u8>) -> Result<bool, BufError> {
+		match &mut self.kind {
+			Kind::Static { read: true, .. } => Ok(false),
+			Kind::Static { len, read } => {
+				*read = true;
+				read_into(&self.file, 0, *len, out).map(|_| true)
+			}
+			Kind::Live { seen, .. } => {
+				let generation = Header::read(&self.file)?.generation;
+				if generation == *seen || Header::is_mid_write(generation) {
+					return Ok(false);
+				}
+				match snapshot(&self.file, out) {
+					Ok(generation) => {
+						*seen = generation;
+						Ok(true)
+					}
+					Err(BufError::Busy) => Ok(false),
+					Err(e) => {
+						*seen = generation;
+						Err(e)
+					}
+				}
+			}
+		}
 	}
 
 	/// writes the contents to the start of `out`, in the kernel when it can so the bytes
 	/// never pass through this process
+	///
+	/// a live one always takes the long way, what the kernel copied couldn't be taken back if
+	/// it changed partway
 	pub fn copy_to(&self, out: &File) -> Result<(), BufError> {
+		let Kind::Static { len, .. } = self.kind else {
+			return Ok(out.write_all_at(&self.bytes()?, 0)?);
+		};
 		let (mut src, mut dst) = (0, 0);
-		while src < self.len {
-			let left = usize::try_from(self.len - src).unwrap_or(usize::MAX);
+		while src < len {
+			let left = usize::try_from(len - src).unwrap_or(usize::MAX);
 			match copy_file_range(&self.file, Some(&mut src), out, Some(&mut dst), left) {
 				Ok(0) => return Err(BufError::TooShort),
 				Ok(_) => {}
@@ -91,28 +158,20 @@ impl Buf<Raw> {
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, BufError> {
 		let file = memfd()?;
 		file.write_all_at(bytes, 0)?;
-		Ok(Self {
-			file,
-			len: bytes.len() as u64,
-			_t: PhantomData,
-		})
+		Ok(Self::new_static(file, bytes.len() as u64))
 	}
 }
 impl<T: Bufferable> Buf<T> {
 	pub fn new(value: &T) -> Result<Self, WriteError> {
 		let file = memfd()?;
-		let len = encode_into(&file, value)?;
-		Ok(Self {
-			file,
-			len,
-			_t: PhantomData,
-		})
+		let len = encode_into(&file, 0, value)?;
+		Ok(Self::new_static(file, len))
 	}
 	pub fn decode(&self) -> Result<T, ReadError> {
 		T::read(&mut DataReader::from_bytes(self.bytes()?))
 	}
 	/// decodes over `out` with [`Convertable::read_into`], keeping `scratch` around between
-	/// calls so a buf that keeps getting updated doesn't allocate once it settles
+	/// calls so rereading doesn't allocate once it settles
 	pub fn decode_into(&self, out: &mut T, scratch: &mut Vec<u8>) -> Result<(), ReadError> {
 		self.bytes_into(scratch)?;
 		let mut data = DataReader::from_bytes(std::mem::take(scratch));
@@ -120,15 +179,51 @@ impl<T: Bufferable> Buf<T> {
 		*scratch = data.into_bytes();
 		res
 	}
+	/// [`Buf::decode`] if there's anything new since the last call. cheap enough to call every
+	/// frame, and a static one is only ever new once
+	///
+	/// if the sender is busy writing this says there's nothing new, so ask again later.
+	/// contents that fail to decode only give an error once
+	pub fn decode_if_changed(&mut self) -> Result<Option<T>, ReadError> {
+		self.if_changed(T::read)
+	}
+	/// [`Buf::decode_if_changed`] over `out`, so it doesn't allocate once it settles. says if
+	/// there was anything new
+	///
+	/// an error can leave `out` partly overwritten
+	pub fn update(&mut self, out: &mut T) -> Result<bool, ReadError> {
+		Ok(self.if_changed(|data| out.read_into(data))?.is_some())
+	}
+	fn if_changed<R>(
+		&mut self,
+		decode: impl FnOnce(&mut DataReader) -> Result<R, ReadError>,
+	) -> Result<Option<R>, ReadError> {
+		let mut bytes = match &mut self.kind {
+			Kind::Live { scratch, .. } => std::mem::take(scratch),
+			Kind::Static { .. } => Vec::new(),
+		};
+		let changed = self.update_bytes(&mut bytes);
+		let mut data = DataReader::from_bytes(bytes);
+		let res = match changed {
+			Ok(true) => decode(&mut data).map(Some),
+			Ok(false) => Ok(None),
+			Err(e) => Err(e.into()),
+		};
+		if let Kind::Live { scratch, .. } = &mut self.kind {
+			*scratch = data.into_bytes();
+		}
+		res
+	}
 }
 impl<T> std::fmt::Debug for Buf<T> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Buf")
 			.field("fd", &self.file.as_fd())
-			.field("len", &self.len)
+			.field("live", &self.is_live())
 			.finish()
 	}
 }
+/// a live one's file has a header before the contents, [`Buf::copy_to`] is the way to get just those
 impl<T> AsFd for Buf<T> {
 	fn as_fd(&self) -> BorrowedFd<'_> {
 		self.file.as_fd()
@@ -136,36 +231,123 @@ impl<T> AsFd for Buf<T> {
 }
 impl<T: 'static> Convertable for Buf<T> {
 	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
-		data.write_u64(self.len)?;
+		self.kind.write(data)?;
 		data.write_fd(self.file.as_fd())
 	}
 	fn write_owned(self, data: &mut impl Sink) -> Result<(), WriteError> {
-		data.write_u64(self.len)?;
+		self.kind.write(data)?;
 		data.write_owned_fd(self.file.into())
 	}
 	fn read(data: &mut DataReader) -> Result<Self, ReadError> {
-		let len = data.read_u64()?;
-		Ok(Self::from_fd(data.read_fd()?, len)?)
+		match data.read_u8()? {
+			STATIC_TAG => {
+				let len = data.read_u64()?;
+				Ok(Self::from_fd(data.read_fd()?, len)?)
+			}
+			LIVE_TAG => Ok(Self::new_live(data.read_fd()?.into())?),
+			tag => Err(ReadError::UnknownEnumVariant(tag.into())),
+		}
 	}
 
 	fn encoded_len(&self) -> usize {
-		size_of::<u64>()
+		match self.kind {
+			Kind::Static { .. } => size_of::<u8>() + size_of::<u64>(),
+			Kind::Live { .. } => size_of::<u8>(),
+		}
+	}
+}
+impl Kind {
+	fn write(&self, data: &mut impl Sink) -> Result<(), WriteError> {
+		match self {
+			Kind::Static { len, .. } => {
+				data.write_u8(STATIC_TAG)?;
+				data.write_u64(*len)
+			}
+			Kind::Live { .. } => data.write_u8(LIVE_TAG),
+		}
 	}
 }
 
-/// the sender's side of a buf you keep rewriting, one memfd reused for every update
+/// the start of a live buf's file, contents come right after
+///
+/// the generation goes up once before a write and once after, so it's odd while the contents
+/// can't be trusted. a reader that sees the same even one before and after copying them knows
+/// nothing changed in between
+struct Header {
+	generation: u64,
+	len: u64,
+}
+impl Header {
+	const SIZE: u64 = 16;
+	const LEN_AT: u64 = 8;
+
+	fn read(file: &File) -> Result<Self, BufError> {
+		let mut b = [0; Self::SIZE as usize];
+		file.read_exact_at(&mut b, 0).map_err(eof_is_short)?;
+		let (generation, len) = b.split_at(Self::LEN_AT as usize);
+		Ok(Self {
+			generation: u64::from_le_bytes(generation.try_into().unwrap()),
+			len: u64::from_le_bytes(len.try_into().unwrap()),
+		})
+	}
+	fn is_mid_write(generation: u64) -> bool {
+		generation % 2 == 1
+	}
+}
+
+const SNAPSHOT_TRIES: usize = 8;
+
+/// copies out a live buf's contents and says which generation they are
+fn snapshot(file: &File, out: &mut Vec<u8>) -> Result<u64, BufError> {
+	for _ in 0..SNAPSHOT_TRIES {
+		let Header { generation, len } = Header::read(file)?;
+		if !Header::is_mid_write(generation) {
+			fence(Ordering::SeqCst);
+			// a made up length shouldn't get to allocate whatever it wants
+			let res = if (fstat(file)?.st_size as u64).saturating_sub(Header::SIZE) < len {
+				Err(BufError::TooShort)
+			} else {
+				read_into(file, Header::SIZE, len, out)
+			};
+			fence(Ordering::SeqCst);
+			if Header::read(file)?.generation == generation {
+				return res.map(|_| generation);
+			}
+		}
+		std::thread::yield_now();
+	}
+	Err(BufError::Busy)
+}
+
+fn read_into(file: &File, at: u64, len: u64, out: &mut Vec<u8>) -> Result<(), BufError> {
+	let size = usize::try_from(len).map_err(|_| BufError::TooLarge(len))?;
+	out.clear();
+	out.try_reserve_exact(size)
+		.map_err(|_| BufError::TooLarge(len))?;
+	out.resize(size, 0);
+	file.read_exact_at(out, at).map_err(eof_is_short)
+}
+
+/// the sender's side of a live [`Buf`], one memfd reused for every update
+///
+/// share it once and everyone who has it sees every update, no message needed. dropping this
+/// just means it never changes again
 ///
 /// whoever you share it with gets a writable fd since memfds can't be handed out read only,
 /// so a peer could scribble over what other peers read
 pub struct BufWriter<T = Raw> {
 	file: File,
+	generation: u64,
 	len: u64,
 	_t: PhantomData<fn() -> T>,
 }
 impl<T> BufWriter<T> {
 	pub fn new() -> Result<Self, BufError> {
+		let file = memfd()?;
+		file.set_len(Header::SIZE)?;
 		Ok(Self {
-			file: memfd()?,
+			file,
+			generation: 0,
 			len: 0,
 			_t: PhantomData,
 		})
@@ -176,33 +358,45 @@ impl<T> BufWriter<T> {
 	pub fn is_empty(&self) -> bool {
 		self.len == 0
 	}
-	/// a new fd to the same file, peers that already have one only need the new [`BufWriter::len`]
-	/// and [`Buf::set_len`]
 	pub fn share(&self) -> Result<Buf<T>, BufError> {
-		Ok(Buf {
-			file: self.file.try_clone()?,
-			len: self.len,
-			_t: PhantomData,
-		})
+		Buf::new_live(self.file.try_clone()?)
 	}
-	fn resize(&mut self, len: u64) -> Result<(), BufError> {
-		self.file.set_len(len)?;
-		self.len = len;
+	/// `write` puts the contents after the header and gives back their length
+	///
+	/// if it fails the generation stays odd, so nobody reads the mess until a later one works
+	fn rewrite<E: From<BufError>>(
+		&mut self,
+		write: impl FnOnce(&File) -> Result<u64, E>,
+	) -> Result<(), E> {
+		self.generation |= 1;
+		self.put(0, self.generation)?;
+		fence(Ordering::SeqCst);
+		self.len = write(&self.file)?;
+		self.put(Header::LEN_AT, self.len)?;
+		self.file
+			.set_len(Header::SIZE + self.len)
+			.map_err(BufError::from)?;
+		fence(Ordering::SeqCst);
+		self.put(0, self.generation + 1)?;
+		self.generation += 1;
 		Ok(())
+	}
+	fn put(&self, at: u64, v: u64) -> Result<(), BufError> {
+		Ok(self.file.write_all_at(&v.to_le_bytes(), at)?)
 	}
 }
 impl BufWriter<Raw> {
 	pub fn set_bytes(&mut self, bytes: &[u8]) -> Result<(), BufError> {
-		self.file.write_all_at(bytes, 0)?;
-		self.resize(bytes.len() as u64)
+		self.rewrite(|file| {
+			file.write_all_at(bytes, Header::SIZE)?;
+			Ok(bytes.len() as u64)
+		})
 	}
 }
 impl<T: Bufferable> BufWriter<T> {
-	/// encodes straight over the shared file, so an encode that fails partway leaves peers
-	/// reading a mix of old and new under the old length
+	/// if this fails everyone keeps what they last read until one that works
 	pub fn set(&mut self, value: &T) -> Result<(), WriteError> {
-		let len = encode_into(&self.file, value)?;
-		Ok(self.resize(len)?)
+		self.rewrite(|file| encode_into(file, Header::SIZE, value))
 	}
 }
 
@@ -221,16 +415,16 @@ fn check(file: &File, len: u64) -> Result<(), BufError> {
 	Ok(())
 }
 
-fn encode_into(file: &File, value: &impl Convertable) -> Result<u64, WriteError> {
+fn encode_into(file: &File, start: u64, value: &impl Convertable) -> Result<u64, WriteError> {
 	let mut w = Chunked {
 		file,
 		chunk: [0; CHUNK],
 		used: 0,
-		at: 0,
+		at: start,
 	};
 	value.write(&mut w)?;
 	w.flush()?;
-	Ok(w.at)
+	Ok(w.at - start)
 }
 
 /// past 32k bigger chunks stop paying for the stack they take
@@ -301,6 +495,8 @@ pub enum BufError {
 	TooShort,
 	#[error("Buf of {0} bytes is too large to read into memory")]
 	TooLarge(u64),
+	#[error("Buf kept changing while it was being read")]
+	Busy,
 	#[error("Buf io failed: {0}")]
 	Io(#[from] io::Error),
 }
@@ -318,7 +514,7 @@ mod tests {
 
 	fn send<T: 'static>(buf: &Buf<T>) -> Result<Buf<T>, ReadError> {
 		let mut data = DataBuilder::new();
-		data.write_u64(buf.len()).unwrap();
+		buf.write(&mut data).unwrap();
 		let fds: FdVec = [buf.as_fd().try_clone_to_owned().unwrap()]
 			.into_iter()
 			.collect();
@@ -343,7 +539,7 @@ mod tests {
 	fn round_trip() {
 		let v = vec![vec![1.0f32, 2.0], vec![], vec![3.5; 4000]];
 		let buf = send(&Buf::new(&v).unwrap()).unwrap();
-		assert!(buf.len() > crate::MAX_MESSAGE_SIZE as u64);
+		assert!(buf.len().unwrap() > crate::MAX_MESSAGE_SIZE as u64);
 		assert_eq!(buf.decode().unwrap(), v);
 	}
 
@@ -400,34 +596,149 @@ mod tests {
 	}
 
 	#[test]
-	fn set_len_follows_the_file() {
-		let sent = Buf::from_bytes(b"abc").unwrap();
-		let mut got = send(&sent).unwrap();
-		sent.file.write_all_at(b"defg", 3).unwrap();
-		got.set_len(7).unwrap();
-		assert_eq!(got.bytes().unwrap(), b"abcdefg");
-		assert!(matches!(got.set_len(8), Err(BufError::TooShort)));
+	fn static_is_new_once() {
+		let mut got = send(&Buf::new(&vec![1u32, 2]).unwrap()).unwrap();
+		assert!(!got.is_live());
+		let mut out = Vec::new();
+		assert!(got.update(&mut out).unwrap());
+		assert_eq!(out, [1, 2]);
+		assert!(!got.update(&mut out).unwrap());
+		assert_eq!(got.decode().unwrap(), [1, 2]);
 	}
 
 	#[test]
-	fn writer_grows_and_shrinks() {
+	fn live_updates_without_a_message() {
 		let mut w = BufWriter::new().unwrap();
-		w.set(&vec![String::from("a"); 3]).unwrap();
 		let mut got = send(&w.share().unwrap()).unwrap();
-		assert_eq!(got.decode().unwrap(), vec![String::from("a"); 3]);
+		assert!(got.is_live());
+		let mut out = vec![String::from("old")];
+		assert!(!got.update(&mut out).unwrap(), "nothing was written yet");
+		assert_eq!(out, ["old"]);
 
-		w.set(&vec![String::from("big"); 5000]).unwrap();
-		got.set_len(w.len()).unwrap();
-		assert_eq!(got.decode().unwrap(), vec![String::from("big"); 5000]);
+		for n in [3, 5000, 0, 1] {
+			let v = vec![String::from("a"); n];
+			w.set(&v).unwrap();
+			assert!(got.update(&mut out).unwrap());
+			assert_eq!(out, v);
+			assert!(!got.update(&mut out).unwrap(), "nothing changed since");
+			assert_eq!(got.len().unwrap(), w.len());
+			assert_eq!(
+				fstat(&w.file).unwrap().st_size as u64,
+				Header::SIZE + w.len()
+			);
+		}
+
+		w.set(&vec![String::from("skipped")]).unwrap();
+		w.set(&vec![String::from("latest")]).unwrap();
+		drop(w);
+		assert!(got.update(&mut out).unwrap());
+		assert_eq!(out, ["latest"]);
+		assert!(!got.update(&mut out).unwrap());
+	}
+
+	#[test]
+	fn decode_if_changed_only_gives_new_values() {
+		let mut w = BufWriter::new().unwrap();
+		let mut live = send(&w.share().unwrap()).unwrap();
+		assert_eq!(live.decode_if_changed().unwrap(), None);
+		for v in [vec![1u32, 2], vec![], vec![3]] {
+			w.set(&v).unwrap();
+			assert_eq!(live.decode_if_changed().unwrap(), Some(v));
+			assert_eq!(live.decode_if_changed().unwrap(), None);
+		}
+
+		let mut fixed = send(&Buf::new(&vec![4u32]).unwrap()).unwrap();
+		assert_eq!(fixed.decode_if_changed().unwrap(), Some(vec![4]));
+		assert_eq!(fixed.decode_if_changed().unwrap(), None);
+	}
+
+	#[test]
+	fn mid_write_keeps_the_old_contents() {
+		let mut w = BufWriter::new().unwrap();
+		w.set(&vec![1u32]).unwrap();
+		let mut got = send(&w.share().unwrap()).unwrap();
+		let mut out = Vec::new();
+		assert!(got.update(&mut out).unwrap());
+
+		let failed = w.rewrite(|file| {
+			file.write_all_at(&[0xff; 64], Header::SIZE)?;
+			Err(BufError::TooShort)
+		});
+		assert!(failed.is_err());
+		assert!(!got.update(&mut out).unwrap());
+		assert_eq!(out, [1]);
+		assert!(matches!(got.bytes(), Err(BufError::Busy)));
+
+		w.set(&vec![2]).unwrap();
+		assert!(got.update(&mut out).unwrap());
+		assert_eq!(out, [2]);
+	}
+
+	#[test]
+	fn bad_contents_only_fail_once() {
+		let mut w = BufWriter::<Vec<String>>::new().unwrap();
+		let mut got = send(&w.share().unwrap()).unwrap();
+		let mut out = Vec::new();
+
+		w.rewrite(|file| {
+			file.write_all_at(&[0xff; 4], Header::SIZE)?;
+			Ok::<_, BufError>(4)
+		})
+		.unwrap();
+		assert!(got.update(&mut out).is_err());
+		assert!(!got.update(&mut out).unwrap());
 
 		w.set(&vec![]).unwrap();
-		assert_eq!(fstat(&w.file).unwrap().st_size as u64, w.len());
-		got.set_len(w.len()).unwrap();
-		assert_eq!(got.decode().unwrap(), Vec::<String>::new());
-		assert_eq!(
-			send(&w.share().unwrap()).unwrap().decode().unwrap(),
-			Vec::<String>::new()
-		);
+		w.put(Header::LEN_AT, 1 << 60).unwrap();
+		assert!(matches!(
+			got.update(&mut out),
+			Err(ReadError::Buf(BufError::TooShort))
+		));
+		assert!(!got.update(&mut out).unwrap());
+	}
+
+	#[test]
+	fn live_needs_a_header() {
+		let mut data = DataBuilder::new();
+		data.write_u8(LIVE_TAG).unwrap();
+		let fds: FdVec = [memfd().unwrap().into()].into_iter().collect();
+		let (_, mut reader) = DataReader::from_wire(data.finish(8).data(), fds).unwrap();
+		assert!(matches!(
+			Buf::<Raw>::read(&mut reader),
+			Err(ReadError::Buf(BufError::TooShort))
+		));
+	}
+
+	/// every write is one number repeated that many times, so any mix of two shows
+	#[test]
+	fn racing_reads_are_never_torn() {
+		let mut w = BufWriter::new().unwrap();
+		let mut got = send(&w.share().unwrap()).unwrap();
+		let writer = std::thread::spawn(move || {
+			for i in 0..4_000u32 {
+				let n = i.wrapping_mul(7919) % 20_000;
+				w.set(&vec![n; n as usize]).unwrap();
+				if i % 4 == 0 {
+					std::thread::sleep(std::time::Duration::from_micros(50));
+				}
+			}
+			w.set(&vec![5; 5]).unwrap();
+		});
+		let (mut out, mut reads) = (Vec::new(), 0);
+		loop {
+			let done = writer.is_finished();
+			if got.update(&mut out).unwrap() {
+				reads += 1;
+				let n = out.len() as u32;
+				assert!(out.iter().all(|v| *v == n), "torn read of {n}");
+			}
+			if done {
+				break;
+			}
+		}
+		writer.join().unwrap();
+		assert!(reads > 100, "only {reads} reads raced, this proves nothing");
+		assert_eq!(out, [5; 5]);
 	}
 
 	#[test]
@@ -435,7 +746,11 @@ mod tests {
 		let mut w = BufWriter::new().unwrap();
 		w.set_bytes(b"hello world").unwrap();
 		w.set_bytes(b"bye").unwrap();
-		assert_eq!(w.share().unwrap().bytes().unwrap(), b"bye");
+		let mut got = w.share().unwrap();
+		assert_eq!(got.bytes().unwrap(), b"bye");
+		let mut out = Vec::new();
+		assert!(got.update_bytes(&mut out).unwrap());
+		assert_eq!(out, b"bye");
 	}
 
 	#[test]
@@ -451,7 +766,7 @@ mod tests {
 		];
 		for v in cases {
 			let buf = send(&Buf::new(&v).unwrap()).unwrap();
-			assert_eq!(buf.len() as usize, v.encoded_len());
+			assert_eq!(buf.len().unwrap() as usize, v.encoded_len());
 			assert_eq!(buf.decode().unwrap(), v);
 		}
 	}
@@ -461,10 +776,9 @@ mod tests {
 		let mut w = BufWriter::new().unwrap();
 		let big = vec![String::from("big"); CHUNK];
 		w.set(&big).unwrap();
-		let mut got = send(&w.share().unwrap()).unwrap();
+		let got = send(&w.share().unwrap()).unwrap();
 		assert_eq!(got.decode().unwrap(), big);
 		w.set(&vec![String::from("small")]).unwrap();
-		got.set_len(w.len()).unwrap();
 		assert_eq!(got.decode().unwrap(), vec![String::from("small")]);
 	}
 
@@ -477,5 +791,15 @@ mod tests {
 		let mut out = vec![0; 20000];
 		file.read_exact_at(&mut out, 0).unwrap();
 		assert_eq!(out, vec![42; 20000]);
+	}
+
+	#[test]
+	fn copy_live_leaves_out_the_header() {
+		let (path, file) = tmp("copy-live");
+		let mut w = BufWriter::new().unwrap();
+		w.set_bytes(&[42; 20000]).unwrap();
+		w.share().unwrap().copy_to(&file).unwrap();
+		assert_eq!(std::fs::read(&path).unwrap(), vec![42; 20000]);
+		let _ = std::fs::remove_file(&path);
 	}
 }

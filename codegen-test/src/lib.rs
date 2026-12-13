@@ -407,8 +407,13 @@ mod tests {
 		let (_node, local) = test_node();
 		let shapes = vec![protocol::test::Shape::Circle { radius: 1.0 }; 3000];
 		let buf = gluon_ipc::Buf::new(&shapes).unwrap();
-		assert!(buf.len() > gluon_ipc::MAX_MESSAGE_SIZE as u64);
+		assert!(buf.len().unwrap() > gluon_ipc::MAX_MESSAGE_SIZE as u64);
 		assert_eq!(local.proxy().count_shapes(buf).await.unwrap(), 3000);
+
+		let mut w = gluon_ipc::BufWriter::new().unwrap();
+		w.set(&shapes).unwrap();
+		let live = w.share().unwrap();
+		assert_eq!(local.proxy().count_shapes(live).await.unwrap(), 3000);
 	}
 
 	/// end to end latency of shipping lots of data, run with
@@ -797,7 +802,7 @@ mod tests {
 	fn generated_bufferable() {
 		use protocol::test::{EXTERNAL_PROTOCOL, Palette, Shape};
 		let buf = gluon_ipc::Buf::new(&vec![Shape::Named { name: "hi".into() }; 2000]).unwrap();
-		assert!(buf.len() > gluon_ipc::MAX_MESSAGE_SIZE as u64);
+		assert!(buf.len().unwrap() > gluon_ipc::MAX_MESSAGE_SIZE as u64);
 		assert_eq!(
 			buf.decode().unwrap(),
 			vec![Shape::Named { name: "hi".into() }; 2000]
