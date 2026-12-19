@@ -10,7 +10,7 @@ authors = ["Nova King <technobaboo@proton.me>"]
 license = "MIT"
 
 [workspace.dependencies]
-strong-ipc = "0.1.0"
+strong-ipc = "0.1.2"
 
 [workspace.dependencies.gluon-ipc-codegen]
 version = "0.2.0"
