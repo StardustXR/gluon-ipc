@@ -74,6 +74,10 @@ impl<T> Buf<T> {
 		})
 	}
 
+	#[deprecated(
+		since = "0.3.1",
+		note = "Live buffers have many Design issues, please use static buffers with an explicit update method call instead."
+	)]
 	/// whether its sender might change it, so if it's worth calling [`Buf::update`] again
 	pub fn is_live(&self) -> bool {
 		matches!(self.kind, Kind::Live { .. })
@@ -217,6 +221,7 @@ impl<T: Bufferable> Buf<T> {
 }
 impl<T> std::fmt::Debug for Buf<T> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		#[expect(deprecated)]
 		f.debug_struct("Buf")
 			.field("fd", &self.file.as_fd())
 			.field("live", &self.is_live())
@@ -358,6 +363,10 @@ impl<T> BufWriter<T> {
 	pub fn is_empty(&self) -> bool {
 		self.len == 0
 	}
+	#[deprecated(
+		since = "0.3.1",
+		note = "Live buffers have many Design issues, please use static buffers with an explicit update method call instead."
+	)]
 	pub fn share(&self) -> Result<Buf<T>, BufError> {
 		Buf::new_live(self.file.try_clone()?)
 	}
@@ -597,6 +606,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated)]
 	fn static_is_new_once() {
 		let mut got = send(&Buf::new(&vec![1u32, 2]).unwrap()).unwrap();
 		assert!(!got.is_live());
@@ -608,6 +618,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated)]
 	fn live_updates_without_a_message() {
 		let mut w = BufWriter::new().unwrap();
 		let mut got = send(&w.share().unwrap()).unwrap();
@@ -638,6 +649,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated)]
 	fn decode_if_changed_only_gives_new_values() {
 		let mut w = BufWriter::new().unwrap();
 		let mut live = send(&w.share().unwrap()).unwrap();
@@ -654,6 +666,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated)]
 	fn mid_write_keeps_the_old_contents() {
 		let mut w = BufWriter::new().unwrap();
 		w.set(&vec![1u32]).unwrap();
@@ -676,6 +689,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated)]
 	fn bad_contents_only_fail_once() {
 		let mut w = BufWriter::<Vec<String>>::new().unwrap();
 		let mut got = send(&w.share().unwrap()).unwrap();
@@ -712,6 +726,7 @@ mod tests {
 
 	/// every write is one number repeated that many times, so any mix of two shows
 	#[test]
+	#[expect(deprecated)]
 	fn racing_reads_are_never_torn() {
 		let mut w = BufWriter::new().unwrap();
 		let mut got = send(&w.share().unwrap()).unwrap();
@@ -743,6 +758,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated)]
 	fn writer_raw() {
 		let mut w = BufWriter::new().unwrap();
 		w.set_bytes(b"hello world").unwrap();
@@ -773,6 +789,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated)]
 	fn writer_set_over_chunks() {
 		let mut w = BufWriter::new().unwrap();
 		let big = vec![String::from("big"); CHUNK];
@@ -795,6 +812,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated)]
 	fn copy_live_leaves_out_the_header() {
 		let (path, file) = tmp("copy-live");
 		let mut w = BufWriter::new().unwrap();
